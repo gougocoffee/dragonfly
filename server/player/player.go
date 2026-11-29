@@ -1060,6 +1060,58 @@ func (p *Player) respawn(f func(p *Player)) {
 	})
 }
 
+// MoveToWorld moves the player to the world passed, placing it at the position
+// passed in it. The player is removed from its current world and added to the
+// target world, after which its session switches its chunk stream to the new
+// world and clients see the move as a respawn. It returns an error if the
+// target world could not be entered; in that case the player stays in its
+// original world.
+//
+// Note that the player may be re-added as a new handle: after a successful
+// call, the returned player should be used instead of the receiver.
+func (p *Player) MoveToWorld(w *world.World, pos cube.Pos) (np *Player, err error) {
+	if p.session() == session.Nop {
+		return nil, fmt.Errorf("player has no session connected")
+	}
+	src := p.tx.World()
+	if w == nil {
+		return nil, fmt.Errorf("target world is nil")
+	}
+	if w == src {
+		p.Teleport(pos.Vec3Middle())
+		return p, nil
+	}
+
+	p.Wake()
+	p.Extinguish()
+	p.ResetFallDistance()
+
+	handle := p.tx.RemoveEntity(p)
+	restore := func(tx *world.Tx) {
+		_ = tx.AddEntity(handle)
+	}
+
+	var moved *Player
+	task := w.Do(func(tx *world.Tx) {
+		np := tx.AddEntity(handle).(*Player)
+		np.Teleport(pos.Vec3Middle())
+		np.session().SendRespawn(pos.Vec3Middle(), p)
+		np.SetVisible()
+		moved = np
+	})
+	if task.Err() != nil {
+		src.Do(restore).OnDone(func(error) {})
+		return nil, fmt.Errorf("move to world %v: %w", w.Name(), task.Err())
+	}
+	task.OnDone(func(err error) {
+		if err == nil {
+			return
+		}
+		src.Do(restore).OnDone(func(error) {})
+	})
+	return moved, nil
+}
+
 // spawnLocation designates a players safe spawn location.
 func (p *Player) spawnLocation() (playerSpawn cube.Pos, w *world.World, spawnBlockBroken bool, previousDimension world.Dimension) {
 	tx := p.tx
