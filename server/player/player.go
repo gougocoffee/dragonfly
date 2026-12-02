@@ -21,6 +21,7 @@ import (
 	"github.com/df-mc/dragonfly/server/item"
 	"github.com/df-mc/dragonfly/server/item/enchantment"
 	"github.com/df-mc/dragonfly/server/item/inventory"
+	"github.com/df-mc/dragonfly/server/permission"
 	"github.com/df-mc/dragonfly/server/player/bossbar"
 	"github.com/df-mc/dragonfly/server/player/chat"
 	"github.com/df-mc/dragonfly/server/player/debug"
@@ -49,6 +50,7 @@ type playerData struct {
 	scale             float64
 
 	gameMode world.GameMode
+	perm     permission.Role
 	skin     skin.Skin
 	s        *session.Session
 	h        Handler
@@ -1060,58 +1062,6 @@ func (p *Player) respawn(f func(p *Player)) {
 	})
 }
 
-// MoveToWorld moves the player to the world passed, placing it at the position
-// passed in it. The player is removed from its current world and added to the
-// target world, after which its session switches its chunk stream to the new
-// world and clients see the move as a respawn. It returns an error if the
-// target world could not be entered; in that case the player stays in its
-// original world.
-//
-// Note that the player may be re-added as a new handle: after a successful
-// call, the returned player should be used instead of the receiver.
-func (p *Player) MoveToWorld(w *world.World, pos cube.Pos) (np *Player, err error) {
-	if p.session() == session.Nop {
-		return nil, fmt.Errorf("player has no session connected")
-	}
-	src := p.tx.World()
-	if w == nil {
-		return nil, fmt.Errorf("target world is nil")
-	}
-	if w == src {
-		p.Teleport(pos.Vec3Middle())
-		return p, nil
-	}
-
-	p.Wake()
-	p.Extinguish()
-	p.ResetFallDistance()
-
-	handle := p.tx.RemoveEntity(p)
-	restore := func(tx *world.Tx) {
-		_ = tx.AddEntity(handle)
-	}
-
-	var moved *Player
-	task := w.Do(func(tx *world.Tx) {
-		np := tx.AddEntity(handle).(*Player)
-		np.Teleport(pos.Vec3Middle())
-		np.session().SendRespawn(pos.Vec3Middle(), p)
-		np.SetVisible()
-		moved = np
-	})
-	if task.Err() != nil {
-		src.Do(restore).OnDone(func(error) {})
-		return nil, fmt.Errorf("move to world %v: %w", w.Name(), task.Err())
-	}
-	task.OnDone(func(err error) {
-		if err == nil {
-			return
-		}
-		src.Do(restore).OnDone(func(error) {})
-	})
-	return moved, nil
-}
-
 // spawnLocation designates a players safe spawn location.
 func (p *Player) spawnLocation() (playerSpawn cube.Pos, w *world.World, spawnBlockBroken bool, previousDimension world.Dimension) {
 	tx := p.tx
@@ -1827,11 +1777,23 @@ func (p *Player) UsingItem() bool {
 // returns immediately.
 // UseItemOnBlock does nothing if the block at the cube.Pos passed is of the type block.Air.
 func (p *Player) UseItemOnBlock(pos cube.Pos, face cube.Face, clickPos mgl64.Vec3) {
-	if _, ok := p.tx.Block(pos).(block.Air); ok || !p.canReach(pos.Vec3Centre()) {
+	b := p.tx.Block(pos)
+	if _, ok := b.(block.Air); ok || !p.canReach(pos.Vec3Centre()) {
 		// The client used its item on a block that does not exist server-side or one it couldn't reach. Stop trying
 		// to use the item immediately.
 		p.resendNearbyBlocks(pos, face)
 		return
+	}
+	if _, ok := b.(block.Activatable); ok {
+		_, container := b.(block.Container)
+		if container && !p.HasPermission(permission.AbilityOpenContainers) {
+			p.resendNearbyBlocks(pos, face)
+			return
+		}
+		if !container && !p.HasPermission(permission.AbilityDoorsAndSwitches) {
+			p.resendNearbyBlocks(pos, face)
+			return
+		}
 	}
 	ctx := NewEventContext(p.tx, p)
 	if p.Handler().HandleItemUseOnBlock(ctx, pos, face, clickPos); ctx.Cancelled() {
@@ -1839,7 +1801,6 @@ func (p *Player) UseItemOnBlock(pos cube.Pos, face cube.Face, clickPos mgl64.Vec
 		return
 	}
 	i, left := p.HeldItems()
-	b := p.tx.Block(pos)
 	if act, ok := b.(block.Activatable); ok {
 		// If a player is sneaking, it will not activate the block clicked, unless it is not holding any
 		// items, in which case the block will be activated as usual.
@@ -1920,6 +1881,13 @@ func (p *Player) UseItemOnEntity(e world.Entity) bool {
 // If the player cannot reach the entity at its position, the method returns immediately.
 func (p *Player) AttackEntity(e world.Entity) bool {
 	if !p.canReach(e.Position()) {
+		return false
+	}
+	if _, isPlayer := e.(*Player); isPlayer {
+		if !p.HasPermission(permission.AbilityAttackPlayers) {
+			return false
+		}
+	} else if !p.HasPermission(permission.AbilityAttackMobs) {
 		return false
 	}
 
@@ -2019,6 +1987,10 @@ func (p *Player) StartBreaking(pos cube.Pos, face cube.Face) {
 	p.AbortBreaking()
 	if _, air := p.tx.Block(pos).(block.Air); air || !p.canReach(pos.Vec3Centre()) {
 		// The block was either out of range or air, so it can't be broken by the player.
+		return
+	}
+	if !p.HasPermission(permission.AbilityMine) {
+		p.resendNearbyBlock(pos)
 		return
 	}
 	if _, ok := p.tx.Block(pos.Side(face)).(block.Fire); ok {
@@ -2160,7 +2132,7 @@ func (p *Player) PlaceBlock(pos cube.Pos, b world.Block, ctx *item.UseContext) {
 // placeBlock makes the player place the block passed at the position passed, granted it is within the range
 // of the player. A bool is returned indicating if a block was placed successfully.
 func (p *Player) placeBlock(pos cube.Pos, b world.Block, ignoreBBox bool) bool {
-	if !p.canReach(pos.Vec3Centre()) || !p.GameMode().AllowsEditing() {
+	if !p.canReach(pos.Vec3Centre()) || !p.GameMode().AllowsEditing() || !p.HasPermission(permission.AbilityBuild) {
 		p.resendNearbyBlocks(pos, cube.Faces()...)
 		return false
 	}
@@ -2226,7 +2198,7 @@ func (p *Player) BreakBlock(pos cube.Pos) {
 		// Don't do anything if the position broken is already air.
 		return
 	}
-	if !p.canReach(pos.Vec3Centre()) || !p.GameMode().AllowsEditing() {
+	if !p.canReach(pos.Vec3Centre()) || !p.GameMode().AllowsEditing() || !p.HasPermission(permission.AbilityMine) {
 		p.resendNearbyBlocks(pos)
 		return
 	}

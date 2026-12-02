@@ -13,6 +13,7 @@ import (
 	"github.com/df-mc/dragonfly/server/block"
 	"github.com/df-mc/dragonfly/server/entity"
 	"github.com/df-mc/dragonfly/server/internal/packbuilder"
+	"github.com/df-mc/dragonfly/server/permission"
 	"github.com/df-mc/dragonfly/server/player"
 	"github.com/df-mc/dragonfly/server/player/chat"
 	"github.com/df-mc/dragonfly/server/player/playerdb"
@@ -186,11 +187,16 @@ func (conf Config) New() *Server {
 	// Copy resources so that the slice can't be edited afterward.
 	conf.Resources = slices.Clone(conf.Resources)
 
+	permissions, err := permission.Open("permissions.json")
+	if err != nil {
+		conf.Log.Error("load permissions: " + err.Error())
+	}
 	srv := &Server{
-		conf:     conf,
-		incoming: make(chan incoming),
-		p:        make(map[uuid.UUID]*onlinePlayer),
-		world:    &world.World{}, nether: &world.World{}, end: &world.World{},
+		conf:        conf,
+		incoming:    make(chan incoming),
+		p:           make(map[uuid.UUID]*onlinePlayer),
+		permissions: permissions,
+		world:       &world.World{}, nether: &world.World{}, end: &world.World{},
 	}
 	for _, lf := range conf.Listeners {
 		l, err := lf(conf)

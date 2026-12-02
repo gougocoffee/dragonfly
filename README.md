@@ -46,19 +46,106 @@ Contributions are very welcome! Issues, pull requests and feature requests are h
 request? Consider joining our [Discord server](https://discord.gg/U4kFWHhTNR) to discuss your changes! Also have a read through the
 [CONTRIBUTING.md](https://github.com/df-mc/dragonfly/blob/master/.github/CONTRIBUTING.md) for more info.
 
-## 多世界（本分支新增）
+## 多世界 + 世界菜单（插件实现，核心零改动）
 
-本分支在 Dragonfly 上增加了多世界支持：主世界之外可以再加载任意多个**独立存储、
-同为主世界维度**的附加世界，玩家可以在它们之间传送。
+以前多世界的代码是直接写进 `server/` 的（`server.AddWorld`、`player.MoveToWorld`），
+现在全部撤出去了：`server/server.go`、`server/player/player.go` 已还原成上游版本，
+**对核心是 0 改动**。多世界的创建、跨世界传送、菜单界面都在插件里用公开 API 完成。
 
-- 启动参数 `-extra-worlds`：附加世界目录列表，逗号分隔，例如
-  `./dragonfly -extra-worlds worlds/lobby,worlds/skyblock`。每个目录是一个独立世界
-  （自己的 LevelDB 与 level.dat），不存在时自动创建；世界名取目录名。
-- 游戏内命令：
-  - `/worlds` 列出所有已加载的世界（标注当前所在）
-  - `/wtp <世界名>` 传送到指定世界（落在该世界出生点）
-- 启动参数 `-no-auth`：关闭 Xbox Live 登录校验，供网易客户端与离线客户端连接。
+### 玩法
 
-代码入口：`server.AddWorld`（创建附加世界）、`server.Worlds`/`WorldByName`（查询）、
-`player.MoveToWorld`（跨世界传送）。跨世界切换复用 Dragonfly 自身的
-`handleWorldSwitch` 流程，区块流、缓存与实体可见性自动处理。
+- 进服自动发一个「菜单钟」，放在快捷栏最后一格（那格有东西就找别的空格）
+- **右键空中** 或 **右键方块** → 弹出「世界传送」表单，点按钮直接传过去
+- 右键箱子、按钮这类可交互方块不会被抢，照常开箱子
+- 命令：`/menu` 开菜单并补钟、`/wtp <世界名>` 传到该世界出生点、`/worlds` 列出全部世界、
+  `/plugins` 列出已加载插件
+- `/tp` 四种写法：
+  - `/tp <玩家名>` 传到那名玩家身边（跨世界也行）
+  - `/tp <世界名>` 传到那个世界的出生点
+  - `/tp <x> <y> <z>` 在当前世界传到坐标，支持 `~` 相对（`/tp ~ ~10 ~`）
+  - `/tp <世界名> <x> <y> <z>` 跨世界传到坐标
+- 进服和每次换世界后自动打开左上角坐标显示（配置 `showCoordinates`）
+
+### 目录结构
+
+```
+host/                     插件宿主（新包，不碰 server/*）
+_plugin-src/worldmenu/    世界菜单插件源码
+plugins/                  运行时插件目录，放 *.so
+build.sh                  一键构建服务器 + 全部插件
+```
+
+`_plugin-src` 前面的下划线是故意的：Go 工具默认忽略下划线开头的目录，
+所以 `go build ./...`、golangci-lint 不会把插件当成没有 main 函数的 main 包报错。
+
+### 构建与运行
+
+```shell
+./build.sh          # 服务器 -> run/dragonfly-mw，插件 -> run/plugins/*.so
+cd run && ./start.sh
+```
+
+插件是 Go 原生 plugin（`-buildmode=plugin`），必须和服务器二进制用**同一份源码、
+同一个 Go 版本、同样的编译参数**构建，否则加载时会报
+`plugin was built with a different version of package ...`。所以插件不要单独
+`go build`，统一走 `build.sh`（改了 `host/` 或 `server/` 之后要重新跑一遍）。
+
+macOS 上如果 Command Line Tools 的 SDK 比自带的 ld 新，链接会报
+`tapi error: malformed file`，`build.sh` 会自动挑一个能被正确解析的旧 SDK 再编译。
+
+### 配置
+
+`plugins/worldmenu/config.json`，首次启动自动生成：
+
+| 字段 | 说明 |
+| --- | --- |
+| `menuItemSlot` | 菜单钟默认放第几格快捷栏（0-8） |
+| `menuTitle` / `menuBody` | 表单标题与说明文字 |
+| `worldsDir` | 附加世界目录，默认 `worlds` |
+| `autoLoadWorlds` | 自动把 `worlds/` 下每个子文件夹加载成一个世界 |
+| `includeVanillaDimensions` | 是否把下界、末地也列进菜单 |
+| `worlds` | 手动登记的世界（可指向 `worlds/` 之外，元素为 `{dir,name,desc,icon}`） |
+| `displayNames` | 按世界名覆盖菜单上显示的名字 |
+| `icons` | 按世界名覆盖按钮图标（资源包路径，如 `textures/items/compass_item`） |
+
+加新地图：把世界文件夹丢进 `run/worlds/`（可以直接放别的服务器导出的基岩版世界），
+重启后菜单里就有了，`/wtp` 的世界名就是文件夹名。
+
+### 写自己的插件
+
+插件就是一个 `package main` 的 Go 包，导出 `func New() host.Plugin`：
+
+```go
+package main
+
+import (
+	"github.com/df-mc/dragonfly/host"
+	"github.com/df-mc/dragonfly/server/player"
+)
+
+type myPlugin struct{ log *slog.Logger }
+
+func New() host.Plugin { return &myPlugin{} }
+
+func (p *myPlugin) Name() string    { return "myplugin" }  // 同时是配置目录名
+func (p *myPlugin) Version() string { return "0.1.0" }
+
+func (p *myPlugin) Enable(ctx *host.Context) error {
+	p.log = ctx.Log          // 带插件名的日志器
+	_ = ctx.Server           // 服务器实例
+	_ = ctx.Dir              // plugins/myplugin/，已建好
+	return nil
+}
+
+func (p *myPlugin) OnJoin(pl *player.Player) { pl.Message("你好") }
+```
+
+可选实现的接口（实现哪个就收哪个事件，不用全写）：`OnJoin`、`OnQuit`、
+`OnItemUse`（右键空中）、`OnItemUseOnBlock`（右键方块）、`OnChangeWorld`、`Close`。
+把源码放到 `_plugin-src/你的插件/`，跑 `./build.sh` 就会编成 `run/plugins/你的插件.so`。
+
+### 已知限制
+
+- Go 的 plugin 只支持 Linux / FreeBSD / macOS，Windows 不行
+- 跨世界传送走的是会话自带的区块流切换，没有原版的 loading 画面（等于 nk 的即时传送），
+  实测区块正常推送、物品栏和聊天都不受影响

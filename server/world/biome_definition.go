@@ -3,9 +3,22 @@ package world
 import (
 	"encoding/binary"
 	"slices"
+	"strings"
 
 	"github.com/sandertv/gophertunnel/minecraft/protocol"
 )
+
+// biomeDefinitionName returns the biome name in the namespaced form the client expects.
+// The client's biome definitions (as exported from BDS) use names like "minecraft:jungle".
+// A bare name such as "jungle" no longer matches since 1.21.40, so the client silently falls
+// back to default biome colours (plain grass green) instead of the biome's own tint.
+func biomeDefinitionName(b interface{ String() string }) string {
+	name := b.String()
+	if strings.HasPrefix(name, "minecraft:") {
+		return name
+	}
+	return "minecraft:" + name
+}
 
 var (
 	// maxVanillaBiomeID is the highest ID used by vanilla biomes.
@@ -50,13 +63,13 @@ func BiomeDefinitions() ([]protocol.BiomeDefinition, []string) {
 	slices.Sort(ids)
 
 	for _, id := range ids {
-		intern(biomes[id].String())
+		intern(biomeDefinitionName(biomes[id]))
 	}
 
 	encodedBiomes := make([]protocol.BiomeDefinition, 0, len(biomes))
 	for _, id := range ids {
 		b := biomes[id]
-		nameIndex := intern(b.String())
+		nameIndex := intern(biomeDefinitionName(b))
 		tags := b.Tags()
 		tagIndices := make([]uint16, len(tags))
 		for i, tag := range tags {

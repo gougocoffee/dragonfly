@@ -9,7 +9,6 @@ import (
 	"maps"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -22,12 +21,12 @@ import (
 	"github.com/df-mc/dragonfly/server/internal/iteminternal"
 	"github.com/df-mc/dragonfly/server/internal/sliceutil"
 	_ "github.com/df-mc/dragonfly/server/item" // Imported for maintaining correct initialisation order.
+	"github.com/df-mc/dragonfly/server/permission"
 	"github.com/df-mc/dragonfly/server/player"
 	"github.com/df-mc/dragonfly/server/player/chat"
 	"github.com/df-mc/dragonfly/server/player/skin"
 	"github.com/df-mc/dragonfly/server/session"
 	"github.com/df-mc/dragonfly/server/world"
-	"github.com/df-mc/dragonfly/server/world/mcdb"
 	"github.com/go-gl/mathgl/mgl32"
 	"github.com/go-gl/mathgl/mgl64"
 	"github.com/google/uuid"
@@ -49,10 +48,6 @@ type Server struct {
 
 	world, nether, end *world.World
 
-	// extraWorlds 是多世界支持的附加世界：与主世界同维度（Overworld），各自独立的
-	// 存储目录，玩家可通过命令或插件在它们之间移动。见 AddWorld 与 Worlds。
-	extraWorlds []*world.World
-
 	customBlocks     []protocol.BlockEntry
 	customItems      []protocol.ItemEntry
 	customDimensions []protocol.DimensionDefinition
@@ -64,6 +59,8 @@ type Server struct {
 	// p holds a map of all players currently connected to the server. When they
 	// leave, they are removed from the map.
 	p map[uuid.UUID]*onlinePlayer
+	// permissions holds the visitor/member/operator/custom roles of players.
+	permissions *permission.Store
 	// pwg is a sync.WaitGroup used to wait for all players to be disconnected
 	// before server shutdown, so that their data is saved properly.
 	pwg sync.WaitGroup
@@ -189,64 +186,6 @@ func (srv *Server) Nether() *world.World {
 // entering an end portal in the world returned by the World method.
 func (srv *Server) End() *world.World {
 	return srv.end
-}
-
-// Worlds returns all worlds currently loaded on the server: the overworld, the
-// nether, the end and any additional worlds created with AddWorld.
-func (srv *Server) Worlds() []*world.World {
-	srv.pmu.RLock()
-	defer srv.pmu.RUnlock()
-	ws := make([]*world.World, 0, 3+len(srv.extraWorlds))
-	ws = append(ws, srv.world, srv.nether, srv.end)
-	return append(ws, srv.extraWorlds...)
-}
-
-// WorldByName returns the loaded world with the name passed, or nil if no such
-// world is loaded. The name of a world is the value of World.Name, which is
-// derived from its storage folder.
-func (srv *Server) WorldByName(name string) *world.World {
-	for _, w := range srv.Worlds() {
-		if w != nil && w.Name() == name {
-			return w
-		}
-	}
-	return nil
-}
-
-// AddWorld creates and loads an additional world with the storage directory
-// passed, using the same settings as the default overworld: an overworld-type
-// dimension, its own provider in dir and the configured generator. Additional
-// worlds are ticked and saved like the default ones and are included in
-// Worlds. The folder is created if it does not yet exist.
-func (srv *Server) AddWorld(dir string) (*world.World, error) {
-	logger := srv.conf.Log.With("world", dir)
-	provider, err := mcdb.Config{Log: logger}.Open(dir)
-	if err != nil {
-		return nil, fmt.Errorf("open world provider %v: %w", dir, err)
-	}
-	// 用目录名作为世界名，避免所有附加世界都叫 level.dat 里的默认名 "World"，
-	// 导致按名字查找/传送时分不清世界。
-	name := filepath.Base(filepath.Clean(dir))
-	provider.Settings().Name = name
-	conf := world.Config{
-		Log:                 logger,
-		Dim:                 world.Overworld,
-		Provider:            provider,
-		Generator:           srv.conf.Generator(world.Overworld),
-		RandomTickSpeed:     srv.conf.RandomTickSpeed,
-		ReadOnly:            srv.conf.ReadOnlyWorld,
-		SaveInterval:        srv.conf.SaveInterval,
-		ChunkUnloadInterval: srv.conf.ChunkUnloadInterval,
-		ChunkLoadWorkers:    srv.conf.ChunkLoadWorkers,
-		Entities:            srv.conf.Entities,
-		Blocks:              srv.conf.Blocks,
-	}
-	w := conf.New()
-	srv.pmu.Lock()
-	srv.extraWorlds = append(srv.extraWorlds, w)
-	srv.pmu.Unlock()
-	logger.Info("Opened additional world.", "name", w.Name())
-	return w, nil
 }
 
 // MaxPlayerCount returns the maximum amount of players that are allowed to
@@ -398,9 +337,7 @@ func (srv *Server) close() {
 	}
 
 	srv.conf.Log.Debug("Closing worlds...")
-	worlds := []*world.World{srv.end, srv.nether, srv.world}
-	worlds = append(worlds, srv.extraWorlds...)
-	for _, w := range worlds {
+	for _, w := range []*world.World{srv.end, srv.nether, srv.world} {
 		if err := w.Close(); err != nil {
 			srv.conf.Log.Error(fmt.Sprintf("Close dimension %v: ", w.Dimension()) + err.Error())
 		}
@@ -589,6 +526,8 @@ func (srv *Server) defaultGameData() minecraft.GameData {
 		GameRules: []protocol.GameRule{
 			{Name: "naturalregeneration", Value: false},
 			{Name: "locatorBar", Value: false},
+			// 显示物品 NBT 标记：minecraft:item_lock 的红色角标需要 showtags=true。
+			{Name: "showtags", Value: true},
 		},
 
 		ServerAuthoritativeInventory: true,
@@ -656,6 +595,15 @@ func (srv *Server) createPlayer(id uuid.UUID, conn session.Conn, conf player.Con
 	conf.Locale, _ = language.Parse(strings.Replace(conn.ClientData().LanguageCode, "_", "-", 1))
 	conf.Skin = srv.parseSkin(conn.ClientData())
 	conf.Session = s
+
+	role, autoOp, err := srv.permissions.RoleForJoin(conf.Name)
+	if err != nil {
+		srv.conf.Log.Error("save permissions: " + err.Error())
+	}
+	if autoOp {
+		srv.conf.Log.Info("已将首位加入的玩家设为操作员", "player", conf.Name)
+	}
+	conf.Permission = role
 
 	handle := world.EntitySpawnOpts{Position: conf.Position, ID: id}.New(player.Type, conf)
 	s.SetHandle(handle, conf.Skin)

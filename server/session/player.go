@@ -18,6 +18,7 @@ import (
 	"github.com/df-mc/dragonfly/server/item/creative"
 	"github.com/df-mc/dragonfly/server/item/inventory"
 	"github.com/df-mc/dragonfly/server/item/recipe"
+	"github.com/df-mc/dragonfly/server/permission"
 	"github.com/df-mc/dragonfly/server/player/debug"
 	"github.com/df-mc/dragonfly/server/player/dialogue"
 	"github.com/df-mc/dragonfly/server/player/form"
@@ -519,6 +520,10 @@ func (s *Session) SendGameMode(c Controllable) {
 
 // SendAbilities sends the abilities of the Controllable entity of the session to the client.
 func (s *Session) SendAbilities(c Controllable) {
+	role := permission.Role{}
+	if pr, ok := c.(interface{ Permission() permission.Role }); ok {
+		role = pr.Permission()
+	}
 	mode, abilities := c.GameMode(), uint32(0)
 	if mode.AllowsFlying() {
 		abilities |= protocol.AbilityMayFly
@@ -548,10 +553,12 @@ func (s *Session) SendAbilities(c Controllable) {
 	if mode == world.GameModeSpectator {
 		abilities = protocol.AbilityBuild | protocol.AbilityMine | protocol.AbilityDoorsAndSwitches | protocol.AbilityOpenContainers |
 			protocol.AbilityAttackPlayers | protocol.AbilityAttackMobs
+	} else {
+		abilities = applyRoleAbilities(abilities, role.Abilities())
 	}
 	pk := &packet.UpdateAbilities{AbilityData: protocol.AbilityData{
 		EntityUniqueID:     selfEntityRuntimeID,
-		PlayerPermissions:  packet.PermissionLevelMember,
+		PlayerPermissions:  protocolPermissionLevel(role.Level),
 		CommandPermissions: protocol.CommandPermissionLevelAny,
 		Layers: []protocol.AbilityLayer{
 			{
@@ -568,6 +575,15 @@ func (s *Session) SendAbilities(c Controllable) {
 		pk.AbilityData.Layers = append([]protocol.AbilityLayer{spectatorAbilityLayer}, pk.AbilityData.Layers...)
 	}
 	s.writePacket(pk)
+	if mode != world.GameModeSpectator {
+		s.writePacket(&packet.AdventureSettings{
+			CommandPermissionLevel:  uint32(protocol.CommandPermissionLevelAny),
+			ActionPermissions:       actionPermissions(abilities),
+			PermissionLevel:         uint32(protocolPermissionLevel(role.Level)),
+			CustomStoredPermissions: actionPermissions(uint32(role.Abilities())),
+			PlayerUniqueID:          selfEntityRuntimeID,
+		})
+	}
 }
 
 // spectatorAbilityLayer is the ability layer sent on top of the base layer of a player in spectator mode. It keeps

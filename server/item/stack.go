@@ -29,6 +29,9 @@ type Stack struct {
 	anvilCost int
 
 	data map[string]any
+	// nbt holds raw NBT tags that are written to the item stack when it is
+	// sent to a client, such as minecraft:item_lock.
+	nbt map[string]any
 
 	enchantments map[EnchantmentType]Enchantment
 }
@@ -457,6 +460,30 @@ func (s Stack) Values() map[string]any {
 		return nil
 	}
 	return maps.Clone(s.data)
+}
+
+// WithNBT returns a copy of the Stack with a raw NBT tag set at the key passed. Unlike WithValue, the value
+// is written directly into the item's network NBT, so it can be used for vanilla components such as
+// minecraft:item_lock. Passing a nil value removes the tag.
+func (s Stack) WithNBT(key string, value any) Stack {
+	s.nbt = cloneMap(s.nbt)
+	if value != nil {
+		s.nbt[key] = value
+	} else {
+		delete(s.nbt, key)
+		if len(s.nbt) == 0 {
+			s.nbt = nil
+		}
+	}
+	return s
+}
+
+// NBT returns a copy of the raw NBT tags set on the Stack with WithNBT.
+func (s Stack) NBT() map[string]any {
+	if s.Empty() {
+		return nil
+	}
+	return maps.Clone(s.nbt)
 }
 
 // cloneMap calls maps.Clone, but initialises m if it does not yet exist.
